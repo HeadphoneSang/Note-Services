@@ -62,7 +62,7 @@ public class GlobalJwtFilter implements GlobalFilter {
             "/api/auth/user/register",
             "/api/auth/user/send-email-code",
             "/api/auth/user/email-login",
-            "/api/auth/user/token-info",
+            "/api/auth/user/token/validate",
             "/api/auth/captcha"
     );
 
