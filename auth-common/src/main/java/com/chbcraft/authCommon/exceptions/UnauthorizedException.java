@@ -1,6 +1,7 @@
 package com.chbcraft.authCommon.exceptions;
 
 import com.chcbcraft.dto.vo.Result;
+import lombok.Getter;
 import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.ResponseStatus;
 
@@ -16,6 +17,7 @@ import java.util.Map;
  *
  * @see AuthError
  */
+@Getter
 @ResponseStatus(HttpStatus.UNAUTHORIZED)
 public class UnauthorizedException extends RuntimeException {
 
@@ -41,10 +43,6 @@ public class UnauthorizedException extends RuntimeException {
         super(message);
         this.err = err;
         this.detail = detail;
-    }
-
-    public AuthError getErr() {
-        return err;
     }
 
     /** 只读视图；未设置附加数据时返回 null */

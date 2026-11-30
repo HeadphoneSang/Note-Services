@@ -188,7 +188,7 @@ public class UserService {
         // 6. 设备会话门禁：LUA 脚本原子地完成 sessionId 查重、设备数量限额检查与会话登记，
         String sessionId = UUID.randomUUID().toString();
         String setKey = AuthRedisKey.USER_SESSION_SET.build(user.getId());
-        long expireTime = System.currentTimeMillis() + jwtService.getExpirationTime();
+        long expireTime = System.currentTimeMillis() + jwtService.getRefreshExpirationTime();
         Long ans = stringRedisTemplate.execute(checkAndAddScript, Collections.singletonList(setKey), sessionId, String.valueOf(jwtService.getSessionLimit()), String.valueOf(expireTime));
         validateCAA(ans);
         // 登录验证通过
