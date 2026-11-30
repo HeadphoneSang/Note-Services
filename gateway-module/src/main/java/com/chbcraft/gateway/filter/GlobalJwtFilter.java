@@ -56,13 +56,16 @@ public class GlobalJwtFilter implements GlobalFilter {
     }
 
     // 不需要鉴权的接口（均属 auth 服务）
+    // 注意：/api/auth/user/token/validate 不在白名单 —— 009 起它是 Bearer 鉴权式
+    // 校验接口，依赖网关校验过期并下发 EXPIRED_NEED_REFRESH，客户端拦截器据此
+    // 无感刷新后重发（新 Bearer 头）。放白名单会导致过期 401 由 auth 裸下、
+    // 客户端重发时 query/头语义混乱（见 auth UserController#getInfoByToken 注释）
     private static final List<String> WHITE_LIST = List.of(
             "/api/auth/user/login",
             "/api/auth/user/refresh",
             "/api/auth/user/register",
             "/api/auth/user/send-email-code",
             "/api/auth/user/email-login",
-            "/api/auth/user/token/validate",
             "/api/auth/captcha"
     );
 

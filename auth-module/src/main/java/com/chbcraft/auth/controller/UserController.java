@@ -11,6 +11,7 @@ import com.chbcraft.auth.service.UserService;
 import jakarta.annotation.PostConstruct;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.*;
 import java.util.Map;
 
@@ -104,20 +105,27 @@ public class UserController {
     }
 
     /**
-     * 通过 Token 获取用户信息（不依赖拦截器，手动校验 token）
-     * GET /user/token-info?token=xxx
+     * 校验 AccessToken 有效性并返回所属用户信息
+     * GET /user/token/validate
      * <p>
-     * 适用于客户端持有 token 字符串但想查看所属用户信息的场景
+     * Bearer 鉴权式：token 从 Authorization 头读取（009-flutter-double-token 约定）。
+     * 本接口<b>不在</b>网关白名单 → access 过期时由网关先返回 401
+     * （err=EXPIRED_NEED_REFRESH），客户端拦截器无感刷新后携带新 Bearer 头重发即可通过。
+     * <p>
+     * 历史形态（query 传参 ?token=xxx）已废弃：token 位于 query 时，客户端拦截器
+     * 刷新后重发原请求会原样保留旧 query，恒定 401，与无感刷新重试机制天然冲突；
+     * 且裸 token 会被 {@code JwtService#extractToken} 的 substring(7) 破坏。
      * begin at 2026/11/16
-     * release at 2026/11/17
+     * release at 2026/11/17，Bearer 化改版 at 2026/11/29
      */
     @GetMapping("/token/validate")
-    public Result<User> getInfoByToken(@RequestParam("token") String accessToken) {
-        // 校验 token 是否为空
-        if (accessToken == null || accessToken.trim().isEmpty()) {
-            return Result.error("void_token");
+    public Result<User> getInfoByToken(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader) {
+        // 校验凭证是否携带且为 Bearer 形态（网关已先行校验，此处兜底防御）
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return Result.unauthorized(AuthError.UNAUTHORIZED.name(), "未登录或凭证缺失", null);
         }
-        User user = userService.validAccTokenAndExtract(accessToken);
+        User user = userService.validAccTokenAndExtract(authHeader);
         return Result.success(user);
         // unauthorized 异常由全局异常处理器处理，这里无需显式返回
     }
