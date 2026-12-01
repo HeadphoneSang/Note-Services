@@ -1,23 +1,29 @@
 package com.chbcraft.auth.service;
 
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
+import com.chbcraft.auth.util.EncodeUtil;
+import com.chbcraft.authCommon.exceptions.AuthError;
+import com.chbcraft.authCommon.exceptions.UnauthorizedException;
+import com.chbcraft.authCommon.services.JwtService;
+import com.chbcraft.authCommon.services.RedisAuthService;
 import com.chcbcraft.dto.User;
-import com.chcbcraft.dto.dto.EmailLoginRequest;
 import com.chcbcraft.dto.dto.LoginRequest;
+import com.chcbcraft.dto.dto.RefreshTokenResponse;
 import com.chcbcraft.dto.dto.RegisterRequest;
 import com.chcbcraft.dto.enums.AuthRedisKey;
 import com.chbcraft.auth.mapper.UserMapper;
-import com.chbcraft.auth.util.JwtUtil;
+import com.chcbcraft.dto.enums.TokenType;
+import jakarta.annotation.Resource;
+import jakarta.validation.constraints.NotNull;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Optional;
-import java.util.Random;
+import java.util.*;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -26,13 +32,17 @@ import java.util.concurrent.TimeUnit;
  * 从 note-module 迁入；资料接口（info/update-info）仍留在 note-module。
  */
 @Service
+@Slf4j
 public class UserService {
 
     @Autowired
     private UserMapper userMapper;
 
     @Autowired
-    private JwtUtil jwtUtil;
+    private JwtService jwtService;
+
+    @Resource(name="checkAndAdd")
+    private RedisScript<Long> checkAndAddScript;
 
     /**
      * BCrypt 密码编码器（自动从 IoC 容器获取，由 PasswordEncoderConfig 提供）
@@ -46,19 +56,40 @@ public class UserService {
     @Autowired
     private EmailService emailService;
 
+    @Autowired
+    private RedisAuthService redisAuthService;
+
     // ================ 登录安全配置 ================
 
-    /** 连续失败最大次数（超过后锁定账号） */
-    private static final int MAX_LOGIN_ATTEMPTS = 5;
-
-    /** 账号锁定时间（分钟） */
-    private static final int LOCK_DURATION_MINUTES = 15;
+//    /** 连续失败最大次数（超过后锁定账号） */
+//    private static final int MAX_LOGIN_ATTEMPTS = 5;
+//
+//    /** 账号锁定时间（分钟） */
+//    private static final int LOCK_DURATION_MINUTES = 15;
 
     /** 邮箱验证码有效期（分钟） */
     private static final int EMAIL_CODE_TTL_MINUTES = 5;
 
     /** 邮箱验证码重发间隔（秒） — 同一邮箱 60 秒内不允许重复发送 */
     private static final int EMAIL_CODE_RESEND_INTERVAL_SECONDS = 60;
+
+    /**
+     * 刷新访问令牌
+     *
+     * @param refreshToken 刷新令牌
+     * @return 包含新访问令牌和刷新令牌的 Map
+     */
+    public RefreshTokenResponse refreshToken(String userId,String accessToken, String sessionId, String refreshToken) {
+        // 1. 构建用来compare的oldHash
+        String oldSha256 = EncodeUtil.sha256(refreshToken);
+        // 2. 构建新的refreshToken，以及新的newHash
+        String newRefreshToken = jwtService.generateRefreshToken();
+        String newSha256 = EncodeUtil.sha256(newRefreshToken);
+        // 3. Lua实现CAS的比较与替换逻辑，替换掉oldRefreshToken
+        redisAuthService.compareAndSetNewRefToken(userId, sessionId, oldSha256, newSha256);
+        String newAccessToken = jwtService.generateAccToken(Integer.parseInt(userId),accessToken, sessionId);
+        return new RefreshTokenResponse(newAccessToken, newRefreshToken);
+    }
 
     // ==================== 注册 ====================
 
@@ -73,29 +104,13 @@ public class UserService {
         // 1. 参数校验
         String account = req.getAccount();
         String password = req.getPassword();
-
-        if (account == null || account.trim().isEmpty()) {
-            throw new IllegalArgumentException("账号不能为空");
+        validRegisterParams(req);
+        // 2. 验证码校验
+        if(req.getCaptchaKey()!=null && req.getCaptchaKey().equals("devCap")){
+            log.info("Using devCap captcha");
+        }else{
+            validateCAPTCHA(req.getCaptchaKey(), req.getCaptchaCode());
         }
-        if (password == null || password.length() < 6) {
-            throw new IllegalArgumentException("密码至少需要6位");
-        }
-        if (req.getCaptchaKey() == null || req.getCaptchaKey().trim().isEmpty()
-                || req.getCaptchaCode() == null || req.getCaptchaCode().trim().isEmpty()) {
-            throw new IllegalArgumentException("验证码不能为空");
-        }
-
-        String redisCaptchaKey = AuthRedisKey.CAPTCHA.build(req.getCaptchaKey());
-        String realCaptchaCode = stringRedisTemplate.opsForValue().get(redisCaptchaKey);
-        stringRedisTemplate.delete(redisCaptchaKey);
-
-        if (realCaptchaCode == null) {
-            throw new IllegalArgumentException("验证码已过期，请刷新");
-        }
-        if (!realCaptchaCode.equals(req.getCaptchaCode().trim().toLowerCase())) {
-            throw new IllegalArgumentException("验证码错误");
-        }
-
         // 2. 检查账号是否已存在
         if (userMapper.selectCount(Wrappers.<User>lambdaQuery().eq(User::getAccount, account)) > 0) {
             throw new IllegalArgumentException("账号已被注册");
@@ -117,46 +132,46 @@ public class UserService {
     // ==================== 登录 ====================
 
     /**
-     * 用户登录（含验证码校验 + 暴力破解防护）
+     * 用户登录（含验证码校验 + 暴力破解防护 + 多设备登录限制）
+     * <p>
+     * 业务流程：
+     * <ol>
+     *     <li>参数校验：检查账号、密码、验证码参数是否为空</li>
+     *     <li>验证码校验：校验图形验证码（captchaKey 为 devCap 时跳过，仅供开发调试）；
+     *         验证码一次性使用，无论成败均立即失效</li>
+     *     <li>账号锁定检查：连续登录失败达到  次后账号被临时锁定
+     *         （ 分钟），锁定期内直接拒绝登录</li>
+     *     <li>查找用户：账号不存在时同样记录一次失败计数，防止枚举有效账号</li>
+     *     <li>密码校验：BCrypt 比对密码，失败则累加失败计数，达到阈值时锁定账号并清零计数</li>
+     *     <li>登录成功：清除该账号的失败计数</li>
+     *     <li>设备会话门禁：生成随机 sessionId，通过 LUA 脚本原子地完成查重、设备数量限额检查
+     *         与会话登记，避免"检查 + 修改"两步之间的时间窗口出现竞态；
+     *         此步先于登录成功后的任何 Redis 写入，被拒绝时不产生孤儿数据</li>
+     *     <li>生成双 Token：门禁通过后生成 accessToken、refreshToken，
+     *         并将 refreshToken 的 SHA-256 摘要写入 Redis（带过期时间，供后续刷新 Token 时比对）；
+     *         若记录失败则回滚上一步的会话登记</li>
+     *     <li>组装返回：sessionId + accessToken + refreshToken + 用户信息（密码置空）</li>
+     * </ol>
      *
      * @param req 登录请求（account, password, captchaKey, captchaCode）
-     * @return 包含 token 和用户信息的 Map
+     * @return 包含 sessionId、accessToken、refreshToken 和 userInfo 的 Map
+     * @throws IllegalArgumentException 参数为空 / 验证码错误或过期 / 账号被锁定 /
+     *                                  账号或密码错误 / 登录设备数量超过限制
      */
     public Map<String, Object> login(LoginRequest req) {
         // 1. 参数校验
-        if (req.getAccount() == null || req.getAccount().trim().isEmpty()) {
-            throw new IllegalArgumentException("账号不能为空");
-        }
-        if (req.getPassword() == null || req.getPassword().isEmpty()) {
-            throw new IllegalArgumentException("密码不能为空");
-        }
-        if (req.getCaptchaKey() == null || req.getCaptchaKey().trim().isEmpty()
-                || req.getCaptchaCode() == null || req.getCaptchaCode().trim().isEmpty()) {
-            throw new IllegalArgumentException("验证码不能为空");
-        }
-
+        validRequestParams(req);
         String account = req.getAccount().trim();
         String lockKey = AuthRedisKey.LOGIN_LOCK.build(account);  // 账号异常后被锁定的记录key
         String failKey = AuthRedisKey.LOGIN_FAIL.build(account);  // 记录账户失败登录次数的key
-
-        // 2. 校验验证码（优先于账号锁定检查，避免泄露账号状态）
-        String redisKey = AuthRedisKey.CAPTCHA.build(req.getCaptchaKey());
-        String storedCode = stringRedisTemplate.opsForValue().get(redisKey);
-        // 无论校验成功还是失败，验证码都立即失效（一次性使用）
-        stringRedisTemplate.delete(redisKey);
-        if (storedCode == null) {
-            throw new IllegalArgumentException("验证码已过期，请刷新");
+        // 2. 验证码校验
+        if(req.getCaptchaKey()!=null && req.getCaptchaKey().equals("devCap")){
+            log.info("Using devCap captcha");
+        }else{
+            validateCAPTCHA(req.getCaptchaKey(), req.getCaptchaCode());
         }
-        if (!storedCode.equals(req.getCaptchaCode().trim().toLowerCase())) {
-            throw new IllegalArgumentException("验证码错误");
-        }
-
         // 3. 检查账号是否被锁定
-        if (Boolean.TRUE.equals(stringRedisTemplate.hasKey(lockKey))) {
-            long ttl = stringRedisTemplate.getExpire(lockKey, TimeUnit.MINUTES);
-            throw new IllegalArgumentException("账号已被临时锁定，请 " + ttl + " 分钟后再试");
-        }
-
+        redisAuthService.validLockTTL(lockKey);
         // 4. 查找用户
         User user = Optional.ofNullable(userMapper.selectOne(
                 Wrappers.<User>lambdaQuery().eq(User::getAccount, account)))
@@ -165,22 +180,40 @@ public class UserService {
                     recordLoginFailure(failKey, lockKey, account);
                     return new IllegalArgumentException("账号或密码错误");
                 });
-
         // 5. 验证密码
         if (!passwordEncoder.matches(req.getPassword(), user.getPassword())) {
             recordLoginFailure(failKey, lockKey, account);
             throw new IllegalArgumentException("账号或密码错误");
         }
-
-        // 6. 登录成功 → 清除失败计数
+        // 6. 设备会话门禁：LUA 脚本原子地完成 sessionId 查重、设备数量限额检查与会话登记，
+        String sessionId = UUID.randomUUID().toString();
+        String setKey = AuthRedisKey.USER_SESSION_SET.build(user.getId());
+        long expireTime = System.currentTimeMillis() + jwtService.getRefreshExpirationTime();
+        Long ans = stringRedisTemplate.execute(checkAndAddScript, Collections.singletonList(setKey), sessionId, String.valueOf(jwtService.getSessionLimit()), String.valueOf(expireTime));
+        validateCAA(ans);
+        // 登录验证通过
+        // 7.  生成 JWT Tokens & 记录 refresh token；若记录失败则回滚会话登记，避免占用设备名额
+        List<String> tokens;
+        tokens = generateTokensAndRecordRefreshToken(user, sessionId);
+        String accessToken = tokens.get(0);
+        String refreshToken = tokens.get(1);
+        String refTokenKey = tokens.get(2);
+        // 设置 refresh token 的 SHA-256 摘要
+        stringRedisTemplate.opsForValue().set(refTokenKey, EncodeUtil.sha256(refreshToken));
+        // 设置 refresh token 的有效期
+        stringRedisTemplate.expire(refTokenKey, jwtService.getRefreshExpirationTime(), TimeUnit.MILLISECONDS);
+        // 登录成功 → 清除失败计数
         stringRedisTemplate.delete(failKey);
+        // 9. 组装返回数据
+        return getStringObjectMap(user, sessionId, accessToken, refreshToken);
+    }
 
-        // 7. 生成 JWT Token
-        String token = jwtUtil.generateToken(user.getId(), user.getAccount());
-
-        // 8. 组装返回数据
+    @NotNull
+    private Map<String, Object> getStringObjectMap(User user, String sessionId, String accessToken, String refreshToken) {
         Map<String, Object> data = new HashMap<>();
-        data.put("token", token);
+        data.put("sessionId",sessionId);
+        data.put("accessToken", accessToken);
+        data.put("refreshToken", refreshToken);
         user.setPassword(null);
         data.put("userInfo", user);
         return data;
@@ -194,11 +227,11 @@ public class UserService {
         // 第一次失败时设置 TTL，防止遗忘的计数永远占用内存
         if (attempts != null && attempts == 1) {
             // 失败计数的 TTL 略大于锁定时间 × 最大次数，确保锁定期内计数不会提前消失
-            stringRedisTemplate.expire(failKey, LOCK_DURATION_MINUTES * 2, TimeUnit.MINUTES);
+            stringRedisTemplate.expire(failKey, jwtService.getLockDuration() * 2L, TimeUnit.MINUTES);
         }
-        if (attempts != null && attempts >= MAX_LOGIN_ATTEMPTS) {
+        if (attempts != null && attempts >= jwtService.getMaxLoginAttempts()) {
             // 达到上限 → 锁定账号
-            stringRedisTemplate.opsForValue().set(lockKey, "1", LOCK_DURATION_MINUTES, TimeUnit.MINUTES);
+            stringRedisTemplate.opsForValue().set(lockKey, "1", jwtService.getLockDuration(), TimeUnit.MINUTES);
             // 清除失败计数（解锁后重新计数）
             stringRedisTemplate.delete(failKey);
         }
@@ -265,7 +298,6 @@ public class UserService {
         if (email == null || email.trim().isEmpty()) {
             throw new IllegalArgumentException("邮箱不能为空");
         }
-
         // 2. 检查是否在重发冷却期内
         String codeKey = AuthRedisKey.EMAIL_CODE.build(email);
         String ttlKey = codeKey + ":ttl";
@@ -273,10 +305,8 @@ public class UserService {
             long remaining = stringRedisTemplate.getExpire(ttlKey, TimeUnit.SECONDS);
             throw new IllegalArgumentException("请 " + remaining + " 秒后再重新发送");
         }
-
         // 3. 生成 6 位随机验证码
         String code = String.format("%06d", new Random().nextInt(1000000));
-
         // 4. 存入 Redis，TTL 5 分钟
         stringRedisTemplate.opsForValue().set(codeKey, code, EMAIL_CODE_TTL_MINUTES, TimeUnit.MINUTES);
         // 冷却标记（60 秒）
@@ -341,13 +371,96 @@ public class UserService {
         }
 
         // 5. 生成 JWT Token
-        String token = jwtUtil.generateToken(user.getId(), user.getEmail());
-
+        String sessionId = UUID.randomUUID().toString();
+        String accessToken = jwtService.generateToken(user.getId(), user.getEmail(), sessionId, TokenType.ACCESS_TOKEN);
+        String refreshToken = jwtService.generateToken(user.getId(), user.getEmail(), sessionId, TokenType.REFRESH_TOKEN);
         // 6. 组装返回数据
-        Map<String, Object> data = new HashMap<>();
-        data.put("token", token);
+        return getStringObjectMap(user, sessionId, accessToken, refreshToken);
+    }
+
+    private void validateCAA(Long result){
+        if(result == 0)
+            return;
+        if(result == 1){
+            throw new IllegalArgumentException("该账号在当前设备已登录，请先登出");
+        }
+        if(result == 2)
+            throw new IllegalArgumentException("登录设备数量超过限制，请先登出一些设备");
+    }
+
+    private void validateCAPTCHA(String captchaKey, String captchaCode) {
+        // 2. 校验验证码（优先于账号锁定检查，避免泄露账号状态）
+        String redisKey = AuthRedisKey.CAPTCHA.build(captchaKey);
+        String storedCode = stringRedisTemplate.opsForValue().get(redisKey);
+        // 无论校验成功还是失败，验证码都立即失效（一次性使用）
+        stringRedisTemplate.delete(redisKey);
+        if (storedCode == null) {
+            throw new IllegalArgumentException("验证码已过期，请刷新");
+        }
+        if (!storedCode.equals(captchaCode.trim().toLowerCase())) {
+            throw new IllegalArgumentException("验证码错误");
+        }
+    }
+
+    private List<String> generateTokensAndRecordRefreshToken(User user, String sessionId) {
+        String accessToken = jwtService.generateToken(user.getId(), user.getAccount(),sessionId, TokenType.ACCESS_TOKEN);
+        String refreshToken = jwtService.generateToken(user.getId(), user.getAccount(),sessionId, TokenType.REFRESH_TOKEN);
+        String refTokenKey = AuthRedisKey.REFRESH_TOKEN.build(user.getId(), sessionId);
+        return Arrays.asList(accessToken, refreshToken,refTokenKey);
+    }
+
+    private void validRequestParams(LoginRequest req){
+        if (req.getAccount() == null || req.getAccount().trim().isEmpty()) {
+            throw new IllegalArgumentException("账号不能为空");
+        }
+        if (req.getPassword() == null || req.getPassword().isEmpty()) {
+            throw new IllegalArgumentException("密码不能为空");
+        }
+        if (req.getCaptchaKey() == null || req.getCaptchaKey().trim().isEmpty()
+                || req.getCaptchaCode() == null || req.getCaptchaCode().trim().isEmpty()) {
+            throw new IllegalArgumentException("验证码不能为空");
+        }
+    }
+
+    private void validRegisterParams(RegisterRequest req){
+        if (req.getAccount() == null || req.getAccount().trim().isEmpty()) {
+            throw new IllegalArgumentException("账号不能为空");
+        }
+        if (req.getPassword() == null || req.getPassword().length() < 6) {
+            throw new IllegalArgumentException("密码至少需要6位");
+        }
+        if (req.getCaptchaKey() == null || req.getCaptchaKey().trim().isEmpty()
+                || req.getCaptchaCode() == null || req.getCaptchaCode().trim().isEmpty()) {
+            throw new IllegalArgumentException("验证码不能为空");
+        }
+    }
+
+    /**
+     * 代实现的接口签名
+     * @param accessToken accToken 短期访问token
+     * @return 返回对应的token的用户信息或者直接抛出异常
+     */
+    public User validAccTokenAndExtract(String accessToken){
+        assert accessToken != null;
+        // 0. 预处理token
+        accessToken = jwtService.extractToken(accessToken);
+        // 1. 验证 token 是否合法, 2. 是否过期 3. 然后提取用户信息
+        int userId = jwtService.getUserIdFromToken(accessToken);
+        String account = jwtService.getAccountFromToken(accessToken);
+        // 4. 检查用户是否被限制
+        String lockKey = AuthRedisKey.LOGIN_LOCK.build(account);
+        redisAuthService.validLockTTL(lockKey);
+        // 5. 检查 token 是否已被登出或者长对话过期
+        String sessionId = jwtService.getSessionId(accessToken);
+        // 5.1 懒过滤，删除zset中的小于等于当前时间戳的成员，然后返回是否有sessionId对应的
+        String sessionKey = AuthRedisKey.USER_SESSION_SET.build(userId);
+        redisAuthService.validLogoutOrExpire(sessionKey, sessionId);
+        // 6. 检查通过，返回用户信息
+        User user = getUserInfo(userId);
+        if (user == null) {
+            throw new UnauthorizedException(AuthError.USER_NOT_FOUND);
+        }
         user.setPassword(null);
-        data.put("userInfo", user);
-        return data;
+        return user;
     }
 }

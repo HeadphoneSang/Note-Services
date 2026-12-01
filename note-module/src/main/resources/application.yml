@@ -16,6 +16,7 @@ spring:
       discovery:
         username: nacos
         password: ${NACOS_PASSWORD}
+        namespace: ${spring.profiles.active:dev}
 logging:
   level:
     com.alibaba.cloud.nacos: DEBUG
@@ -44,4 +45,4 @@ mybatis-plus:
       id-type: auto
   type-handlers-package: org.template.handler
 server:
-  port: 8080
+  port: 8082

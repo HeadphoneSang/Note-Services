@@ -1,23 +1,19 @@
 package com.chbcraft.auth.controller;
 
+import com.chbcraft.authCommon.exceptions.AuthError;
+import com.chbcraft.authCommon.services.RedisAuthService;
 import com.chcbcraft.dto.User;
 import com.chcbcraft.dto.context.UserContext;
-import com.chcbcraft.dto.dto.EmailLoginRequest;
-import com.chcbcraft.dto.dto.LoginRequest;
-import com.chcbcraft.dto.dto.RegisterRequest;
-import com.chcbcraft.dto.dto.SendEmailCodeRequest;
+import com.chcbcraft.dto.dto.*;
 import com.chcbcraft.dto.enums.AuthRedisKey;
 import com.chcbcraft.dto.vo.Result;
 import com.chbcraft.auth.service.UserService;
-import com.chbcraft.auth.util.JwtUtil;
 import jakarta.annotation.PostConstruct;
-import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.http.HttpHeaders;
 import org.springframework.web.bind.annotation.*;
-
 import java.util.Map;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 用户控制器（auth 域）— 注册 / 登录 / 登出 / 验证码 / 改密码
@@ -32,7 +28,7 @@ public class UserController {
     private UserService userService;
 
     @Autowired
-    private JwtUtil jwtUtil;
+    private RedisAuthService redisAuthService;
 
     @Autowired
     private StringRedisTemplate stringRedisTemplate;
@@ -41,6 +37,18 @@ public class UserController {
     public void init() {
         // 初始化 Redis Key（调试用固定验证码，用户要求保留）
         stringRedisTemplate.opsForValue().set(AuthRedisKey.CAPTCHA.build("devCapKey"), "head");
+    }
+
+    @PostMapping("/refresh")
+    public Result<Object> refreshToken(@RequestBody RefreshTokenRequest req) {
+        try {
+            if(req.getRefreshToken() == null || req.getRefreshToken().isEmpty() || req.getSessionId() == null || req.getSessionId().isEmpty() || req.getAccount() == null || req.getAccount().isEmpty())
+                return Result.unauthorized(AuthError.UNAUTHORIZED.name(), "刷新失败：参数为空", null);
+            RefreshTokenResponse newTokens = userService.refreshToken(String.valueOf(req.getUserId()), req.getAccount(),req.getSessionId(), req.getRefreshToken());
+            return Result.success("刷新成功", newTokens);
+        } catch (IllegalArgumentException e) {
+            return Result.error(e.getMessage());
+        }
     }
 
     /**
@@ -61,6 +69,7 @@ public class UserController {
     /**
      * 用户登录
      * POST /user/login
+     * release at 2026/11/16
      */
     @PostMapping("/login")
     public Result<Map<String, Object>> login(@RequestBody LoginRequest req) {
@@ -70,6 +79,7 @@ public class UserController {
         } catch (IllegalArgumentException e) {
             return Result.error(e.getMessage());
         }
+        // unauthorized 异常由全局异常处理器处理，这里无需显式返回
     }
 
     /**
@@ -81,59 +91,43 @@ public class UserController {
      * <p>
      * key 统一使用 AuthRedisKey.LOGOUT_TOKEN（note_backbond:logout:token），
      * 与网关 GlobalJwtFilter 的检查口径一致（修复此前两处 key 不一致导致登出不生效的问题）。
+     * <p>
+     * release at 2026/11/18
      */
     @PostMapping("/logout")
-    public Result<String> logout(HttpServletRequest request) {
-        // 从请求头提取 token
-        String authHeader = request.getHeader("Authorization");
-        String token = authHeader.substring(7);
-
-        String logoutKey = AuthRedisKey.LOGOUT_TOKEN.build();
-        // 将 token 加入登出黑名单 Set，并设置 TTL = token 最大过期时间
-        stringRedisTemplate.opsForSet().add(logoutKey, token);
-        stringRedisTemplate.expire(logoutKey, jwtUtil.getExpirationTime(), TimeUnit.MILLISECONDS);
-
-        return Result.success("退出登录成功");
+    public Result<String> logout() {
+        String userId = String.valueOf(UserContext.getUserId());
+        String sessionSetKey = AuthRedisKey.USER_SESSION_SET.build(userId);
+        String sessionId = UserContext.getSessionId();
+        String refreshToken = AuthRedisKey.REFRESH_TOKEN.build(userId, sessionId);
+        redisAuthService.logout(sessionSetKey,refreshToken,sessionId);
+        return Result.success("退出登录成功：" + userId);
     }
 
     /**
-     * 通过 Token 获取用户信息（不依赖拦截器，手动校验 token）
-     * GET /user/token-info?token=xxx
+     * 校验 AccessToken 有效性并返回所属用户信息
+     * GET /user/token/validate
      * <p>
-     * 适用于客户端持有 token 字符串但想查看所属用户信息的场景
+     * Bearer 鉴权式：token 从 Authorization 头读取（009-flutter-double-token 约定）。
+     * 本接口<b>不在</b>网关白名单 → access 过期时由网关先返回 401
+     * （err=EXPIRED_NEED_REFRESH），客户端拦截器无感刷新后携带新 Bearer 头重发即可通过。
+     * <p>
+     * 历史形态（query 传参 ?token=xxx）已废弃：token 位于 query 时，客户端拦截器
+     * 刷新后重发原请求会原样保留旧 query，恒定 401，与无感刷新重试机制天然冲突；
+     * 且裸 token 会被 {@code JwtService#extractToken} 的 substring(7) 破坏。
+     * begin at 2026/11/16
+     * release at 2026/11/17，Bearer 化改版 at 2026/11/29
      */
-    @GetMapping("/token-info")
-    public Result<User> getInfoByToken(@RequestParam("token") String token) {
-        // 校验 token 是否为空
-        if (token == null || token.trim().isEmpty()) {
-            return Result.error("token 不能为空");
+    @GetMapping("/token/validate")
+    public Result<User> getInfoByToken(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authHeader) {
+        // 校验凭证是否携带且为 Bearer 形态（网关已先行校验，此处兜底防御）
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return Result.unauthorized(AuthError.UNAUTHORIZED.name(), "未登录或凭证缺失", null);
         }
-
-        // 检查 token 是否已被登出（与网关/登出接口同一 key）
-        Boolean isLoggedOut = stringRedisTemplate.opsForSet()
-                .isMember(AuthRedisKey.LOGOUT_TOKEN.build(), token);
-        if (Boolean.TRUE.equals(isLoggedOut)) {
-            return Result.unauthorized("令牌已失效，请重新登录");
-        }
-
-        // 检查 token 是否过期
-        if (jwtUtil.isTokenExpired(token)) {
-            return Result.unauthorized("令牌已过期，请重新登录");
-        }
-
-        // 校验 token 签名
-        if (!jwtUtil.validateToken(token)) {
-            return Result.unauthorized("无效的认证令牌");
-        }
-
-        // 解析用户 ID 并查询用户信息
-        int userId = jwtUtil.getUserIdFromToken(token);
-        User user = userService.getUserInfo(userId);
-        if (user == null) {
-            return Result.error("用户不存在");
-        }
-        user.setPassword(null);
+        User user = userService.validAccTokenAndExtract(authHeader);
         return Result.success(user);
+        // unauthorized 异常由全局异常处理器处理，这里无需显式返回
     }
 
     /**
@@ -146,7 +140,7 @@ public class UserController {
     public Result<String> changePassword(@RequestBody Map<String, String> body) {
         Integer userId = UserContext.getUserId();
         if (userId == null) {
-            return Result.unauthorized("未登录");
+            return Result.unauthorized(AuthError.UNAUTHORIZED.name(), "未登录", null);
         }
         try {
             userService.changePassword(userId, body.get("oldPwd"), body.get("newPwd"));
@@ -183,4 +177,6 @@ public class UserController {
             return Result.error(e.getMessage());
         }
     }
+
+
 }

@@ -1,14 +1,22 @@
 package com.chbcraft.gateway.filter;
 
+
+import com.chbcraft.authCommon.exceptions.AuthError;
+import com.chbcraft.authCommon.exceptions.UnauthorizedException;
+import com.chbcraft.authCommon.services.JwtService;
+import com.chbcraft.authCommon.services.RedisAuthService;
+import com.chcbcraft.dto.context.UserContext;
 import com.chcbcraft.dto.enums.AuthRedisKey;
-import com.chbcraft.gateway.utils.JwtUtils;
+import com.chcbcraft.dto.vo.Result;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
-import org.springframework.core.io.buffer.DataBuffer;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -17,37 +25,47 @@ import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
-
-import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 /**
  * 全局 JWT 过滤器
+ * <p>
+ * 鉴权失败统一经 {@link #writeResult} 以 {@link Result} JSON 体返回
+ * （与各业务模块 Controller 的响应结构、字段名保持一致），
+ * 不再手拼 JSON 字符串或返回无 body 的裸 401。
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class GlobalJwtFilter implements GlobalFilter {
 
-    private final JwtUtils jwtUtils;
+    private static final Logger log = LoggerFactory.getLogger(GlobalJwtFilter.class);
 
-    private final StringRedisTemplate stringRedisTemplate;
+    private final JwtService jwtService;
 
-    /** Redis 中存储已注销 token 的 Set 的 key（与 auth 服务 logout 接口同一口径） */
-    private static final String LOGOUT_TOKEN_SET_KEY = AuthRedisKey.LOGOUT_TOKEN.build();
+    private final ObjectMapper objectMapper;
+
+    private final RedisAuthService redisAuthService;
 
     @Autowired
-    public GlobalJwtFilter(JwtUtils jwtUtils, StringRedisTemplate stringRedisTemplate){
-        this.jwtUtils = jwtUtils;
-        this.stringRedisTemplate = stringRedisTemplate;
+    public GlobalJwtFilter(JwtService jwtService,
+                           ObjectMapper objectMapper,
+                           RedisAuthService redisAuthService) {
+        this.jwtService = jwtService;
+        this.objectMapper = objectMapper;
+        this.redisAuthService = redisAuthService;
     }
 
     // 不需要鉴权的接口（均属 auth 服务）
+    // 注意：/api/auth/user/token/validate 不在白名单 —— 009 起它是 Bearer 鉴权式
+    // 校验接口，依赖网关校验过期并下发 EXPIRED_NEED_REFRESH，客户端拦截器据此
+    // 无感刷新后重发（新 Bearer 头）。放白名单会导致过期 401 由 auth 裸下、
+    // 客户端重发时 query/头语义混乱（见 auth UserController#getInfoByToken 注释）
     private static final List<String> WHITE_LIST = List.of(
             "/api/auth/user/login",
+            "/api/auth/user/refresh",
             "/api/auth/user/register",
             "/api/auth/user/send-email-code",
             "/api/auth/user/email-login",
-            "/api/auth/user/token-info",
             "/api/auth/captcha"
     );
 
@@ -69,106 +87,106 @@ public class GlobalJwtFilter implements GlobalFilter {
             return chain.filter(exchange);
         }
 
-        // 2. 获取 Authorization 请求头
+        // 获取 Authorization 请求头
         String authHeader = request.getHeaders()
                 .getFirst(HttpHeaders.AUTHORIZATION);
 
         if (authHeader == null ||
                 !authHeader.startsWith("Bearer ")) {
-            return unauthorized(exchange);
+            return writeResult(exchange, errResult(AuthError.UNAUTHORIZED));
         }
-
-        // 3. 提取 Token
-        String token = authHeader.substring(7).trim();
-
-        if (token.isEmpty()) {
-            return unauthorized(exchange);
-        }
-
+        // 提取 Token
+        String token = jwtService.extractToken(authHeader);
         try {
-            // 校验 Token 签名是否合法
-            if (!jwtUtils.validateToken(token)) {
-                return writeError(exchange.getResponse(), "无效的认证令牌");
+            // 验证
+            try {
+                validateAccessToken(token);
+            } catch (UnauthorizedException e) {
+                return writeResult(exchange, e.toResult());
             }
-            // 检查 token 是否已被登出（Redis 黑名单）
-            Boolean isLoggedOut = stringRedisTemplate.opsForSet().isMember(LOGOUT_TOKEN_SET_KEY, token);
-            if (Boolean.TRUE.equals(isLoggedOut)) {
-                return isLogout(exchange);
-            }
-            // 检查 Token 是否过期
-            if (jwtUtils.isTokenExpired(token)) {
-                return writeError(exchange.getResponse(), "令牌已过期，请重新登录");
-            }
-            // 4. 解析
-            String userId = String.valueOf(jwtUtils.getUserIdFromToken(token));
-
-            // 5. 删除客户端可能伪造的身份请求头
+            // 删除客户端可能伪造的身份请求头
+            String userId = String.valueOf(jwtService.getUserIdFromToken(token));
+            String account = jwtService.getAccountFromToken(token);
+            String sessionId = jwtService.getSessionId(token);
             ServerHttpRequest newRequest = request.mutate()
                     .headers(headers -> {
-                        headers.remove("X-User-Id");
-                        headers.set("X-User-Id", userId);
-                        headers.remove("X-User-Account");
-                        headers.set("X-User-Account", jwtUtils.getAccountFromToken(token));
+                        headers.remove(UserContext.USER_ID_HEADER);
+                        headers.set(UserContext.USER_ID_HEADER, userId);
+                        headers.remove(UserContext.ACCOUNT_HEADER);
+                        headers.set(UserContext.ACCOUNT_HEADER, account);
+                        headers.remove(UserContext.SESSION_ID_HEADER);
+                        headers.set(UserContext.SESSION_ID_HEADER, sessionId);
                     })
                     .build();
-
-            // 6. 将修改后的请求传递给下游服务
+            // 将修改后的请求传递给下游服务
             ServerWebExchange newExchange = exchange.mutate()
                     .request(newRequest)
                     .build();
 
             return chain.filter(newExchange);
-
-        } catch (Exception e) {
-            // Token 无效、过期、签名错误等
-            return unauthorized(exchange);
+        }
+        catch (Exception e) {
+            // Redis 不可用、解析异常等兜底
+            log.warn("JWT 鉴权异常: {}", e.getMessage());
+            return writeResult(exchange, errResult(AuthError.AUTH_FAILED));
         }
     }
-    /**
-     * 统一返回 401 错误
-     */
-    private Mono<Void> writeError(ServerHttpResponse response,
-                                  String message) {
 
-        response.setStatusCode(HttpStatus.UNAUTHORIZED);
-
-        response.getHeaders().setContentType(
-                MediaType.APPLICATION_JSON
-        );
-
-        String result = "{\"code\":401,\"msg\":\"" + message + "\"}";
-
-        DataBuffer buffer = response.bufferFactory()
-                .wrap(result.getBytes(StandardCharsets.UTF_8));
-
-        return response.writeWith(Mono.just(buffer));
+    public void validateAccessToken(String accessToken) {
+        // 校验 Token 签名与有效期
+        jwtService.validateToken(accessToken);
+        // 解析
+        String userId = String.valueOf(jwtService.getUserIdFromToken(accessToken));
+        String account = jwtService.getAccountFromToken(accessToken);
+        // 检查用户是否已经被登出
+        String sessionId = jwtService.getSessionId(accessToken);
+        // 懒过滤，删除SET中的小于等于当前时间戳的成员，然后返回是否有sessionId对应的
+        String sessionKey = AuthRedisKey.USER_SESSION_SET.build(userId);
+        redisAuthService.validLogoutOrExpire(sessionKey, sessionId);
+        // 检查账号是否被锁定（err=ACCOUNT_LOCKED + detail.minutes 直接下发客户端，不再经异常中转被吞掉）
+        String lockKey = AuthRedisKey.LOGIN_LOCK.build(account);
+        redisAuthService.validLockTTL(lockKey);
     }
+
+    /** 以 {@link AuthError} 组装 401 Result（err=枚举名，message=默认文案） */
+    private static Result<Object> errResult(AuthError err) {
+        return Result.unauthorized(err.name(), err.getDefaultMsg(), null);
+    }
+
+    /**
+     * 统一把 {@link Result} 序列化为 JSON 写入响应（等价于 Controller 返回 Result 的效果）。
+     * <p>
+     * 401/403/404/500 映射为真实 HTTP 状态码（浏览器/前端按状态码感知鉴权失败），
+     * 其余（含 200 与未知 code）返回 HTTP 200、错误码放 body —— 与业务模块 Controller 行为一致。
+     */
+    private Mono<Void> writeResult(ServerWebExchange exchange, Result<?> result) {
+        ServerHttpResponse response = exchange.getResponse();
+        response.setStatusCode(httpStatusOf(result.getCode()));
+        response.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+        try {
+            byte[] bytes = objectMapper.writeValueAsBytes(result);
+            return response.writeWith(Mono.just(response.bufferFactory().wrap(bytes)));
+        } catch (JsonProcessingException e) {
+            log.error("Result 序列化失败: {}", result, e);
+            return response.setComplete();
+        }
+    }
+
+    private static HttpStatus httpStatusOf(int code) {
+        return switch (code) {
+            case 401 -> HttpStatus.UNAUTHORIZED;
+            case 403 -> HttpStatus.FORBIDDEN;
+            case 404 -> HttpStatus.NOT_FOUND;
+            case 500 -> HttpStatus.INTERNAL_SERVER_ERROR;
+            default -> HttpStatus.OK;
+        };
+    }
+
     /**
      * 判断是否属于白名单
      */
     private boolean isWhiteList(String path) {
         return WHITE_LIST.contains(path);
-    }
-
-    private Mono<Void> isLogout(ServerWebExchange exchange) {
-        exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
-        exchange.getResponse().getHeaders().setContentType(MediaType.APPLICATION_JSON);
-        String result = "{\"code\":401,\"msg\":\"令牌已失效，请重新登录\"}";
-        DataBuffer buffer = exchange.getResponse().bufferFactory()
-                .wrap(result.getBytes(StandardCharsets.UTF_8));
-        // 写入响应并结束请求
-        return exchange.getResponse().writeWith(Mono.just(buffer));
-    }
-
-    /**
-     * 返回 401
-     */
-    private Mono<Void> unauthorized(ServerWebExchange exchange) {
-        exchange.getResponse().setStatusCode(
-                HttpStatus.UNAUTHORIZED
-        );
-
-        return exchange.getResponse().setComplete();
     }
 
 }
