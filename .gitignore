@@ -5,3 +5,7 @@ target/
 .idea/
 
 # 忽略所有的test
+test/
+
+# 匹配所有 .log 文件
+*.log
