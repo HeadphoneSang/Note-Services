@@ -64,7 +64,16 @@ jobs:
             docker push ccr.ccs.tencentyun.com/project-note/$image:latest
             docker push ccr.ccs.tencentyun.com/project-note/$image:${{ github.sha }}
           done
-
+      # 6. 清理本地历史镜像
+      - name: Cleanup Docker Images
+        if: always()
+        run: |
+          echo "Cleaning up unused Docker images..."
+      
+          docker image prune -a -f
+      
+          echo "Current Docker disk usage:"
+          docker system df
   deploy:
     runs-on: self-hosted
     needs: build
